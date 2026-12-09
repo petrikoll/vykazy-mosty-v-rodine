@@ -1,5 +1,6 @@
 const { Readable } = require("node:stream");
 const googleDriveOAuth = require("./googleDriveOAuth.cjs");
+const appsScriptArchive = require("./googleAppsScriptArchive.cjs");
 const { recordMap, changesBetween, rowRequest, isDeepStrictEqual } = require("./sheetTransactions.cjs");
 
 const SNAPSHOT_HEADER = "záznam JSON";
@@ -75,24 +76,29 @@ function getStatus() {
     const oauthDrive = googleDriveOAuth.getStatus();
     const sheetsConfigured = Boolean(credentials && process.env.GOOGLE_SHEETS_ID);
     const serviceAccountDriveConfigured = Boolean(credentials && process.env.GOOGLE_DRIVE_ROOT_FOLDER_ID);
-    const driveConfigured = oauthDrive.connected || serviceAccountDriveConfigured;
-    const rootFolderId = oauthDrive.connected
-      ? oauthDrive.rootFolderId
-      : process.env.GOOGLE_DRIVE_ROOT_FOLDER_ID || "";
+    const scriptArchive = appsScriptArchive.getConfig();
+    const scriptRequested = appsScriptArchive.isRequested();
+    const driveMode = scriptRequested
+      ? scriptArchive ? "apps-script" : ""
+      : oauthDrive.connected ? "oauth" : serviceAccountDriveConfigured ? "service-account" : "";
+    const driveConfigured = Boolean(driveMode);
+    const rootFolderId = driveMode === "oauth" ? oauthDrive.rootFolderId : process.env.GOOGLE_DRIVE_ROOT_FOLDER_ID || "";
     return {
       configured: sheetsConfigured,
       credentialsConfigured: Boolean(credentials),
       sheetsConfigured,
       driveConfigured,
       driveOAuthConfigured: oauthDrive.configured,
-      driveConnected: oauthDrive.connected,
-      driveMode: oauthDrive.connected ? "oauth" : serviceAccountDriveConfigured ? "service-account" : "",
-      driveAccountEmail: oauthDrive.accountEmail,
+      driveConnected: driveMode === "oauth" || driveMode === "apps-script",
+      driveMode,
+      driveAccountEmail: scriptArchive
+        ? process.env.GOOGLE_DRIVE_ACCOUNT_EMAIL || process.env.GOOGLE_DRIVE_ALLOWED_EMAIL || ""
+        : oauthDrive.accountEmail,
       driveAllowedEmail: oauthDrive.allowedEmail,
-      driveFolderUrl: oauthDrive.folderUrl,
+      driveFolderUrl: scriptArchive ? "https://drive.google.com/drive/folders/" + scriptArchive.rootFolderId : oauthDrive.folderUrl,
       spreadsheetId: process.env.GOOGLE_SHEETS_ID || "",
       rootFolderId,
-      error: "",
+      error: scriptRequested && !scriptArchive ? "Archiv Apps Script nemá kompletní serverové nastavení." : "",
     };
   } catch (error) {
     return {
@@ -524,6 +530,7 @@ async function uploadFile({ name, mimeType, buffer, pathSegments = [] }) {
     }
     return { uploaded: false, reason: "not-configured" };
   }
+  if (status.driveMode === "apps-script") return appsScriptArchive.uploadFile({ name, mimeType, buffer, pathSegments });
   const context = status.driveMode === "oauth"
     ? await googleDriveOAuth.getDriveContext()
     : { ...(await getClients()), rootFolderId: status.rootFolderId };
@@ -550,6 +557,7 @@ async function trashFile(fileId) {
   if (!fileId) return { trashed: false, reason: "missing-id" };
   const status = getStatus();
   if (!status.driveConfigured) return { trashed: false, reason: "not-configured" };
+  if (status.driveMode === "apps-script") return appsScriptArchive.trashFile(fileId);
   const context = status.driveMode === "oauth"
     ? await googleDriveOAuth.getDriveContext()
     : { ...(await getClients()), rootFolderId: status.rootFolderId };
@@ -565,6 +573,7 @@ async function downloadFile(fileId) {
   if (!fileId) throw new Error("Chybí ID souboru na Google Disku.");
   const status = getStatus();
   if (!status.driveConfigured) throw new Error("Google Drive není připojený.");
+  if (status.driveMode === "apps-script") return appsScriptArchive.downloadFile(fileId);
   const context = status.driveMode === "oauth"
     ? await googleDriveOAuth.getDriveContext()
     : { ...(await getClients()), rootFolderId: status.rootFolderId };

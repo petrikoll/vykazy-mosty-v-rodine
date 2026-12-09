@@ -730,6 +730,9 @@ app.get("/api/google-drive/callback", async (req, res) => {
 
 app.post("/api/google-drive/connect", requireAuth, directorOnly, (req, res) => {
   try {
+    if (googleWorkspace.getStatus().driveMode === "apps-script") {
+      return res.status(409).json({ error: "Disk je připojený přes Apps Script." });
+    }
     const authorizationUrl = googleWorkspace.getDriveAuthorizationUrl(req.auth.employee.id);
     res.json({ authorizationUrl });
   } catch (error) {
@@ -739,6 +742,9 @@ app.post("/api/google-drive/connect", requireAuth, directorOnly, (req, res) => {
 
 app.delete("/api/google-drive/connect", requireAuth, directorOnly, async (req, res) => {
   try {
+    if (googleWorkspace.getStatus().driveMode === "apps-script") {
+      return res.status(409).json({ error: "Archiv Apps Script se spravuje v nastavení serveru." });
+    }
     await googleWorkspace.disconnectDrive();
     res.json({ ok: true, google: publicGoogleStatus(req.auth.employee) });
   } catch (error) {
