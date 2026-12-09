@@ -516,7 +516,42 @@ async function ensureFolder(drive, name, parentId) {
   return created.data.id;
 }
 
-async function uploadFile({ name, mimeType, buffer, pathSegments = [] }) {
+function getDriveContext(status) {
+  return status.driveMode === "oauth"
+    ? googleDriveOAuth.getDriveContext()
+    : getClients().then((clients) => ({ ...clients, rootFolderId: status.rootFolderId }));
+}
+
+function driveAccessError(error) {
+  const grant = error.response?.data?.error;
+  if (grant === "invalid_grant" || /invalid_grant|invalid_client/i.test(String(error.message))) {
+    return "Google odmítl přihlášení aplikace. Oprávněný účet musí obnovit připojení v části Disk Google.";
+  }
+  if ([403, 404].includes(Number(error.response?.status || error.code))) {
+    return "Účet aplikace nemá potřebný přístup k archivní složce. Zkontrolujte připojení a oprávnění na Disku Google.";
+  }
+  return "Disk Google se nepodařilo kontaktovat nebo dokončit zápis. Zkuste akci znovu.";
+}
+
+async function verifyDriveAccess() {
+  const status = getStatus();
+  if (!status.driveConfigured) return { available: false, message: "Disk Google zatím není nastavený." };
+  try {
+    const { drive, rootFolderId } = await getDriveContext(status);
+    const { data } = await drive.files.get({
+      fileId: rootFolderId, fields: "mimeType,trashed,capabilities(canAddChildren)", supportsAllDrives: true,
+    });
+    const available = !data.trashed && data.mimeType === "application/vnd.google-apps.folder" && Boolean(data.capabilities?.canAddChildren);
+    return {
+      available,
+      message: available ? "Účet aplikace má přístup k archivu a může do složky přidávat soubory." : "Účet aplikace nemůže do archivní složky přidávat soubory.",
+    };
+  } catch (error) {
+    return { available: false, message: driveAccessError(error) };
+  }
+}
+
+async function uploadFile({ name, mimeType, buffer, pathSegments = [], archiveKey }) {
   const status = getStatus();
   if (!status.driveConfigured) {
     if (process.env.GOOGLE_SHEETS_PRIMARY === "true") {
@@ -524,25 +559,34 @@ async function uploadFile({ name, mimeType, buffer, pathSegments = [] }) {
     }
     return { uploaded: false, reason: "not-configured" };
   }
-  const context = status.driveMode === "oauth"
-    ? await googleDriveOAuth.getDriveContext()
-    : { ...(await getClients()), rootFolderId: status.rootFolderId };
-  const { drive } = context;
-  let parentId = context.rootFolderId;
+  const { drive, rootFolderId } = await getDriveContext(status);
+  let parentId = rootFolderId;
   for (const segment of pathSegments) {
     parentId = await ensureFolder(drive, String(segment), parentId);
   }
-  const response = await drive.files.create({
-    requestBody: { name, parents: [parentId] },
-    media: { mimeType, body: Readable.from(buffer) },
-    fields: "id,name,webViewLink",
-    supportsAllDrives: true,
-  });
+  const appProperties = archiveKey ? { signedArchiveKey: archiveKey } : undefined;
+  let stored;
+  if (archiveKey) {
+    const { data } = await drive.files.list({
+      q: `'${escapeDriveQuery(parentId)}' in parents and trashed=false and appProperties has { key='signedArchiveKey' and value='${escapeDriveQuery(archiveKey)}' }`,
+      fields: "files(id,name,webViewLink)", spaces: "drive", supportsAllDrives: true, includeItemsFromAllDrives: true,
+    });
+    stored = data.files?.[0];
+  }
+  if (!stored) {
+    const response = await drive.files.create({
+      requestBody: { name, parents: [parentId], appProperties },
+      media: { mimeType, body: Readable.from(buffer) },
+      fields: "id,name,webViewLink",
+      supportsAllDrives: true,
+    });
+    stored = response.data;
+  }
   return {
     uploaded: true,
-    id: response.data.id,
-    name: response.data.name,
-    webViewLink: response.data.webViewLink || `https://drive.google.com/file/d/${response.data.id}/view`,
+    id: stored.id,
+    name: stored.name,
+    webViewLink: stored.webViewLink || `https://drive.google.com/file/d/${stored.id}/view`,
   };
 }
 
@@ -550,10 +594,8 @@ async function trashFile(fileId) {
   if (!fileId) return { trashed: false, reason: "missing-id" };
   const status = getStatus();
   if (!status.driveConfigured) return { trashed: false, reason: "not-configured" };
-  const context = status.driveMode === "oauth"
-    ? await googleDriveOAuth.getDriveContext()
-    : { ...(await getClients()), rootFolderId: status.rootFolderId };
-  await context.drive.files.update({
+  const { drive } = await getDriveContext(status);
+  await drive.files.update({
     fileId,
     requestBody: { trashed: true },
     supportsAllDrives: true,
@@ -565,10 +607,8 @@ async function downloadFile(fileId) {
   if (!fileId) throw new Error("Chybí ID souboru na Google Disku.");
   const status = getStatus();
   if (!status.driveConfigured) throw new Error("Google Drive není připojený.");
-  const context = status.driveMode === "oauth"
-    ? await googleDriveOAuth.getDriveContext()
-    : { ...(await getClients()), rootFolderId: status.rootFolderId };
-  const response = await context.drive.files.get({
+  const { drive } = await getDriveContext(status);
+  const response = await drive.files.get({
     fileId,
     alt: "media",
     supportsAllDrives: true,
@@ -587,6 +627,8 @@ module.exports = {
   commitDatabaseChanges,
   deleteRecord,
   downloadFile,
+  driveAccessError,
+  verifyDriveAccess,
   syncDatabaseSnapshot,
   syncRecord,
   trashFile,

@@ -1276,6 +1276,36 @@ app.post("/api/work-reports/submit", requireAuth, async (req, res) => {
   }
 });
 
+app.patch("/api/work-reports/:id/withdraw", requireAuth, async (req, res) => {
+  try {
+    const report = await mutateDb(async (db) => {
+      const item = db.workReports.find((record) => record.id === req.params.id && record.employeeId === req.auth.employee.id);
+      if (!item) {
+        const error = new Error("Váš výkaz nebyl nalezen.");
+        error.status = 404;
+        throw error;
+      }
+      const submission = item.submissionId || item.submittedAt || "";
+      if (item.status !== "submitted" || (req.body?.expectedSubmission != null && req.body.expectedSubmission !== submission)) {
+        const error = new Error("Předání lze zrušit jen u zobrazené verze, která čeká na schválení. Načtěte aktuální výkaz.");
+        error.status = 409;
+        throw error;
+      }
+      const previousSubmission = item.submittedAt;
+      item.status = "draft";
+      item.submittedAt = "";
+      item.managerComment = "";
+      item.updatedAt = now();
+      addAudit(db, req.auth.employee, "withdraw", "workReport", item.id, { previousSubmission });
+      return { data: db, value: item };
+    });
+    const sync = await syncRecordSafe("workReport", report);
+    res.json({ report, sync });
+  } catch (error) {
+    res.status(error.status || 500).json({ error: error.message });
+  }
+});
+
 app.patch("/api/work-reports/:id/status", requireAuth, reportReviewerOnly, async (req, res) => {
   const allowed = new Set(["submitted", "returned", "approved", "printed"]);
   const status = String(req.body?.status || "");
@@ -1290,6 +1320,13 @@ app.patch("/api/work-reports/:id/status", requireAuth, reportReviewerOnly, async
         const forbidden = new Error("Tento výkaz nemáte oprávnění kontrolovat.");
         forbidden.status = 403;
         throw forbidden;
+      }
+      const submission = item.submissionId || item.submittedAt || "";
+      const stale = req.body?.expectedSubmission != null && req.body.expectedSubmission !== submission;
+      if (["returned", "approved"].includes(status) && (item.status !== "submitted" || stale)) {
+        const conflict = new Error("Tato verze výkazu už nečeká na schválení. Načtěte aktuální výkaz.");
+        conflict.status = 409;
+        throw conflict;
       }
       item.status = status;
       item.managerComment = comment;
@@ -2252,6 +2289,24 @@ app.post("/api/meetings/:id/pdf", requireAuth, upload.single("file"), async (req
   }
 });
 
+function signedReportPeriod(input) {
+  if (input.month == null && input.year == null) return null;
+  const month = Number(input.month);
+  const year = Number(input.year);
+  if (!Number.isInteger(month) || month < 1 || month > 12 || !Number.isInteger(year) || year < 1900 || year > 9999) {
+    throw new Error("Vyberte platné období archivace.");
+  }
+  return { month, year };
+}
+
+function matchesSignedPeriod(report, period) {
+  return !period || (Number(report.month) === period.month && Number(report.year) === period.year);
+}
+
+app.get("/api/signed-reports/drive-access", requireAuth, signedReportUploaderOnly, async (_req, res) => {
+  res.json(await googleWorkspace.verifyDriveAccess());
+});
+
 app.post("/api/signed-reports/analyze", requireAuth, signedReportUploaderOnly, signedReportUpload.fields([
   { name: "bundles", maxCount: 50 },
   { name: "bundle", maxCount: 1 },
@@ -2265,83 +2320,150 @@ app.post("/api/signed-reports/analyze", requireAuth, signedReportUploaderOnly, s
     if (files.some((file) => ![".pdf", ".zip"].includes(path.extname(file.originalname).toLowerCase()))) {
       return res.status(400).json({ error: "Podporovány jsou pouze PDF a ZIP soubory." });
     }
+    const period = signedReportPeriod(req.body);
     const db = await readDb();
-    const reports = signedUploadReports(db, req.auth.employee);
+    const expectedReports = signedUploadReports(db, req.auth.employee);
     const analysis = await analyzeBundles({
       files: files.map((file) => ({ buffer: file.buffer, originalName: file.originalname })),
-      reports,
+      reports: expectedReports.filter((item) => matchesSignedPeriod(item, period)),
+      ownerId: req.auth.employee.id,
     });
-    res.json({ ...analysis, expectedReports: reports });
+    const candidates = analysis.candidates.map(({ storedName, ...candidate }) => candidate);
+    const targets = expectedReports.map(({ id, employeeName, positionName, year, month }) => ({ id, employeeName, positionName, year, month }));
+    res.json({
+      importId: analysis.importId, originalName: analysis.originalName, originalNames: analysis.originalNames,
+      createdAt: analysis.createdAt, candidates, expectedReports: targets,
+    });
   } catch (error) {
     res.status(400).json({ error: "Soubory se nepodařilo analyzovat.", details: error.message });
   }
 });
 
-app.post("/api/signed-reports/commit", requireAuth, signedReportUploaderOnly, async (req, res) => {
-  let importDir = "";
-  try {
-    const db = await readDb();
-    const mappings = Array.isArray(req.body?.mappings) ? req.body.mappings : [];
-    if (!mappings.length) throw new Error("Nebyla potvrzena žádná stránka výkazu.");
-    const knownIds = new Set(signedUploadReports(db, req.auth.employee).map((item) => item.id));
-    if (mappings.some((item) => item.reportId && !knownIds.has(item.reportId))) throw new Error("Import odkazuje na neznámý výkaz.");
-    const candidateIds = mappings.map((item) => String(item.candidateId || ""));
-    if (new Set(candidateIds).size !== candidateIds.length) throw new Error("Jedna stránka importu byla přiřazena vícekrát.");
-    const merged = await mergeMappedCandidates(req.body?.importId, mappings);
-    importDir = merged.importDir;
-    const prepared = merged.results.map((result) => ({ ...result, fileHash: fileHash(result.buffer) }));
-    const batchHashes = new Set();
-    for (const result of prepared) {
-      if (batchHashes.has(result.fileHash)) {
-        const conflict = new Error("Stejný podepsaný výkaz je v tomto nahrání zařazen vícekrát.");
-        conflict.status = 409;
-        throw conflict;
-      }
-      batchHashes.add(result.fileHash);
-      const duplicate = findDuplicateByFileHash(db.workReports, result.fileHash);
-      if (duplicate) {
-        const conflict = new Error(`Tento podepsaný soubor už je uložen u výkazu ${duplicate.employeeName} · ${duplicate.positionName} · ${duplicate.month}/${duplicate.year}.`);
-        conflict.status = 409;
-        throw conflict;
-      }
+function signedArchiveMatches(report, importId, uploaderId, candidateKey) {
+  return report?.status === "signed_archived" && report.signedImportId === importId
+    && report.signedArchiveBy === uploaderId && report.signedImportPages === candidateKey;
+}
+
+function signedArchiveSaved(report) {
+  return { reportId: report.id, status: "saved", report };
+}
+
+async function archiveSignedReport(result, { reportId, candidateKey, period, importId, uploader }) {
+  const hash = fileHash(result.buffer);
+  return mutateDb(async (current) => {
+    const item = current.workReports.find((report) => report.id === reportId);
+    if (signedArchiveMatches(item, importId, uploader.id, candidateKey)) return { data: current, value: item };
+    if (!item || !matchesSignedPeriod(item, period) || !signedUploadReports(current, uploader).some((report) => report.id === reportId)) {
+      const error = new Error("Tento výkaz už není dostupný k archivaci ve zvoleném období. Obnovte přehled výkazů.");
+      error.status = 409;
+      throw error;
     }
-    const archived = [];
-    for (const result of prepared) {
-      const report = db.workReports.find((item) => item.id === result.reportId);
-      const filename = `${report.year}-${String(report.month).padStart(2, "0")}__${safeName(report.positionName)}__${safeName(report.employeeName)}__podepsano.pdf`;
-      const uploaded = await googleWorkspace.uploadFile({
+    const duplicate = findDuplicateByFileHash(current.workReports, hash);
+    if (duplicate) {
+      const error = new Error("Toto podepsané PDF již patří k uloženému výkazu. Zkontrolujte přiřazení.");
+      error.status = 409;
+      throw error;
+    }
+    const month = String(item.month).padStart(2, "0");
+    const filename = `${item.year}-${month}__${safeName(item.positionName)}__${safeName(item.employeeName)}__podepsano.pdf`;
+    let uploaded;
+    try {
+      uploaded = await googleWorkspace.uploadFile({
         name: filename, mimeType: "application/pdf", buffer: result.buffer,
-        pathSegments: [String(report.year), "Pracovni vykazy", String(report.month).padStart(2, "0"), report.employeeName],
+        pathSegments: [String(item.year), "Pracovni vykazy", month, item.employeeName],
+        archiveKey: fileHash(Buffer.from(`${item.id}:${hash}`)),
       });
-      let localFilePath = "";
-      if (!uploaded.uploaded) {
-        const directory = path.join(path.dirname(DB_PATH), "signed-reports", String(report.year), String(report.month).padStart(2, "0"));
-        await fs.mkdir(directory, { recursive: true });
-        localFilePath = path.join(directory, `${report.id}.pdf`);
-        await fs.writeFile(localFilePath, result.buffer);
-      }
-      const updated = await mutateDb(async (current) => {
-        const item = current.workReports.find((entry) => entry.id === report.id);
-        item.status = "signed_archived";
-        item.driveFileId = uploaded.id || "";
-        item.driveFileUrl = uploaded.webViewLink || "";
-        item.localFilePath = localFilePath;
-        item.fileHash = result.fileHash;
-        item.signedAt = now();
-        item.updatedAt = now();
-        addAudit(current, req.auth.employee, "signed_archive", "workReport", item.id, { pages: result.pageCount });
-        return { data: current, value: item };
-      });
-      await syncRecordSafe("workReport", updated);
-      archived.push(updated);
+    } catch (error) {
+      throw new Error(googleWorkspace.driveAccessError(error));
     }
-    await removeImport(merged.importDir);
-    importDir = "";
-    res.json({ reports: archived });
+
+    let localFilePath = "";
+    if (!uploaded.uploaded) {
+      const directory = path.join(path.dirname(DB_PATH), "signed-reports", String(item.year), month);
+      await fs.mkdir(directory, { recursive: true });
+      localFilePath = path.join(directory, `${item.id}.pdf`);
+      await fs.writeFile(localFilePath, result.buffer);
+    }
+    item.status = "signed_archived";
+    item.driveFileId = uploaded.id || "";
+    item.driveFileUrl = uploaded.webViewLink || "";
+    item.localFilePath = localFilePath;
+    item.fileHash = hash;
+    item.signedImportId = importId;
+    item.signedImportPages = candidateKey;
+    item.signedArchiveBy = uploader.id;
+    item.signedAt = now();
+    item.updatedAt = item.signedAt;
+    addAudit(current, uploader, "signed_archive", "workReport", item.id, { pages: result.pageCount });
+    return { data: current, value: item };
+  });
+}
+
+app.post("/api/signed-reports/commit", requireAuth, signedReportUploaderOnly, async (req, res) => {
+  try {
+    const selectedPeriod = signedReportPeriod(req.body || {});
+    const period = req.body?.allowOtherPeriods === true ? null : selectedPeriod;
+    const importId = req.body?.importId;
+    const uploader = req.auth.employee;
+    const mappings = req.body?.mappings;
+    if (!Array.isArray(mappings) || !mappings.length || mappings.some((item) => !item?.reportId || !item?.candidateId)) {
+      throw new Error("Potvrďte přiřazení alespoň jedné stránky k výkazu.");
+    }
+    const candidateIds = mappings.map((item) => String(item.candidateId));
+    if (new Set(candidateIds).size !== candidateIds.length) throw new Error("Jedna stránka importu byla přiřazena vícekrát.");
+    const groups = new Map();
+    for (const { reportId, candidateId } of mappings) {
+      const pages = groups.get(reportId) || [];
+      pages.push(candidateId);
+      groups.set(reportId, pages);
+    }
+    const db = await readDb();
+    const targets = new Map(signedUploadReports(db, uploader).map((item) => [item.id, item]));
+    const outcomes = new Map();
+    for (const [reportId, pages] of groups) {
+      const item = db.workReports.find((report) => report.id === reportId);
+      if (item && matchesSignedPeriod(item, period) && signedArchiveMatches(item, importId, uploader.id, pages.join(","))) {
+        outcomes.set(reportId, signedArchiveSaved(item));
+      } else if (!targets.has(reportId) || !matchesSignedPeriod(targets.get(reportId), period)) {
+        outcomes.set(reportId, { reportId, status: "failed", retryable: false, error: "Výkaz není dostupný k archivaci ve zvoleném období." });
+      }
+    }
+
+    const remaining = mappings.filter((item) => !outcomes.has(item.reportId));
+    let importDir;
+    if (remaining.length) {
+      const merged = await mergeMappedCandidates(importId, remaining, uploader.id);
+      importDir = merged.importDir;
+      for (const result of merged.results) {
+        try {
+          const report = await archiveSignedReport(result, {
+            reportId: result.reportId, candidateKey: groups.get(result.reportId).join(","), period, importId, uploader,
+          });
+          await syncRecordSafe("workReport", report);
+          outcomes.set(report.id, signedArchiveSaved(report));
+        } catch (error) {
+          outcomes.set(result.reportId, {
+            reportId: result.reportId, status: "failed", retryable: error.status !== 409, error: error.message,
+          });
+        }
+      }
+    }
+    const reportResults = [...groups.keys()].map((reportId) => outcomes.get(reportId));
+    const reports = reportResults.filter(({ status }) => status === "saved").map(({ report }) => report);
+    const failed = reportResults.find(({ status }) => status === "failed");
+    if (importDir && !failed) {
+      await removeImport(importDir).catch((error) => console.error("Temporary report import cleanup failed:", error.message));
+    }
+    if (!selectedPeriod && failed) {
+      return res.status(failed.retryable ? 400 : 409).json({ reports, outcomes: reportResults, error: failed.error });
+    }
+    res.json({ reports, outcomes: reportResults });
   } catch (error) {
-    res.status(error.status || 400).json({ error: "Podepsané výkazy se nepodařilo uložit.", details: error.message });
-  } finally {
-    if (importDir) await removeImport(importDir).catch((error) => console.error("Temporary report import cleanup failed:", error));
+    const missingImport = error.code === "ENOENT";
+    res.status(missingImport ? 410 : (error.status || 400)).json({
+      error: "Podepsané výkazy se nepodařilo uložit.",
+      details: missingImport ? "Rozpracovaný import už není dostupný. Vyberte znovu zdrojové soubory." : error.message,
+    });
   }
 });
 

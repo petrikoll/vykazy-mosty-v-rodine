@@ -83,22 +83,44 @@ async function unpackBundle(buffer, originalName) {
   return candidates;
 }
 
+function normalizedFilename(sourceName) {
+  return normalize(path.basename(sourceName, path.extname(sourceName)));
+}
+
+function reportsMatchingFilenamePeriod(sourceName, reports) {
+  const filename = normalizedFilename(sourceName);
+  const yearFirst = /(?:^| )((?:19|20)\d{2}) (0?[1-9]|1[0-2])(?= |$)/.exec(filename);
+  if (yearFirst) return reports.filter((report) => Number(report.year) === Number(yearFirst[1]) && Number(report.month) === Number(yearFirst[2]));
+  const monthFirst = /(?:^| )(0?[1-9]|1[0-2]) ((?:19|20)\d{2})(?= |$)/.exec(filename);
+  if (monthFirst) return reports.filter((report) => Number(report.year) === Number(monthFirst[2]) && Number(report.month) === Number(monthFirst[1]));
+  return reports;
+}
+
 function classifyFromFilename(candidate, reports) {
-  const filename = normalize(candidate.sourceName);
+  const filename = normalizedFilename(candidate.sourceName);
+  const words = new Set(filename.split(" "));
+  const paddedFilename = ` ${filename} `;
   let best = null;
+  let tied = false;
   for (const report of reports) {
-    const reportIdMatch = filename.includes(normalize(report.id));
+    const reportIdMatch = paddedFilename.includes(` ${normalize(report.id)} `);
     const employeeTokens = normalize(report.employeeName).split(" ").filter((token) => token.length > 2);
     const positionTokens = normalize(report.positionName).split(" ").filter((token) => token.length > 3);
-    const employeeMatches = employeeTokens.filter((token) => filename.includes(token)).length;
-    const positionMatches = positionTokens.filter((token) => filename.includes(token)).length;
-    const periodMatch = filename.includes(String(report.year)) && (
-      filename.includes(String(report.month).padStart(2, "0")) || filename.includes(String(report.month))
-    );
+    const employeeMatches = employeeTokens.filter((token) => words.has(token)).length;
+    const positionMatches = positionTokens.filter((token) => words.has(token)).length;
+    const year = String(report.year);
+    const month = String(report.month);
+    const paddedMonth = month.padStart(2, "0");
+    const periodMatch = [month, paddedMonth].some((value) => paddedFilename.includes(` ${year} ${value} `) || paddedFilename.includes(` ${value} ${year} `));
     const score = (reportIdMatch ? 10 : 0) + employeeMatches * 2 + positionMatches + (periodMatch ? 2 : 0);
-    if (!best || score > best.score) best = { reportId: report.id, score };
+    if (!best || score > best.score) {
+      best = { reportId: report.id, score };
+      tied = false;
+    } else if (score === best.score) {
+      tied = true;
+    }
   }
-  if (best?.score >= 5) {
+  if (!tied && best?.score >= 5) {
     return { reportId: best.reportId, confidence: Math.min(0.98, 0.55 + best.score * 0.04), method: "filename" };
   }
   return { reportId: "", confidence: 0, method: "unmatched" };
@@ -152,24 +174,39 @@ async function classifyWithGemini(candidate, reports) {
   };
 }
 
-async function analyzeBundles({ files, reports }) {
+const IMPORT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+async function clearExpiredImports() {
+  const dirs = await fs.readdir(IMPORT_ROOT, { withFileTypes: true }).catch((error) => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  await Promise.all(dirs.filter((entry) => {
+    const match = /^IMP-([a-z0-9]+)-[a-f0-9]{8}$/i.exec(entry.name);
+    return entry.isDirectory() && match && Date.now() - Number.parseInt(match[1], 36) > IMPORT_MAX_AGE_MS;
+  }).map((entry) => removeImport(path.join(IMPORT_ROOT, entry.name))));
+}
+
+async function analyzeBundles({ files, reports, ownerId }) {
   const inputFiles = Array.isArray(files) ? files : [];
   if (!inputFiles.length) throw new Error("Nebyl vybrán žádný PDF nebo ZIP soubor.");
   if (inputFiles.length > 50) throw new Error("Najednou lze nahrát nejvýše 50 souborů.");
   const importId = `IMP-${Date.now().toString(36)}-${crypto.randomBytes(4).toString("hex")}`;
   const importDir = path.join(IMPORT_ROOT, importId);
-  await fs.mkdir(importDir, { recursive: true });
+  await clearExpiredImports();
   const unpacked = [];
   for (const file of inputFiles) {
     unpacked.push(...(await unpackBundle(file.buffer, decodeUploadedFilename(file.originalName))));
   }
+  await fs.mkdir(importDir, { recursive: true });
   const candidates = [];
   for (let index = 0; index < unpacked.length; index += 1) {
     const item = unpacked[index];
-    let classification = classifyFromFilename(item, reports);
-    if (!classification.reportId) {
+    const possibleReports = reportsMatchingFilenamePeriod(item.sourceName, reports);
+    let classification = classifyFromFilename(item, possibleReports);
+    if (!classification.reportId && possibleReports.length) {
       try {
-        classification = (await classifyWithGemini(item, reports)) || classification;
+        classification = (await classifyWithGemini(item, possibleReports)) || classification;
       } catch (error) {
         classification = { ...classification, reason: `AI rozpoznání selhalo: ${error.message}` };
       }
@@ -191,6 +228,7 @@ async function analyzeBundles({ files, reports }) {
     importId,
     originalName: originalNames.length === 1 ? originalNames[0] : "",
     originalNames,
+    ownerId,
     createdAt: new Date().toISOString(),
     candidates,
   };
@@ -209,8 +247,19 @@ async function loadManifest(importId) {
   return { importDir, manifest };
 }
 
-async function mergeMappedCandidates(importId, mappings) {
+async function mergeMappedCandidates(importId, mappings, ownerId) {
   const { importDir, manifest } = await loadManifest(importId);
+  if (ownerId && manifest.ownerId !== ownerId) {
+    const error = new Error("Rozpracovaný import není u tohoto účtu dostupný.");
+    error.status = 404;
+    throw error;
+  }
+  if (Date.now() - Date.parse(manifest.createdAt) > IMPORT_MAX_AGE_MS) {
+    await removeImport(importDir);
+    const error = new Error("Rozpracovaný import vypršel. Vyberte znovu zdrojové soubory.");
+    error.status = 410;
+    throw error;
+  }
   const grouped = new Map();
   for (const mapping of mappings || []) {
     if (!mapping.reportId) continue;
@@ -222,7 +271,8 @@ async function mergeMappedCandidates(importId, mappings) {
 
   const results = [];
   for (const [reportId, candidates] of grouped.entries()) {
-    const target = await PDFDocument.create();
+    // Keep the PDF hash stable across retries of the same bundle.
+    const target = await PDFDocument.create({ updateMetadata: false });
     for (const candidate of candidates) {
       const bytes = await fs.readFile(path.join(importDir, candidate.storedName));
       if (candidate.mimeType === "application/pdf") {

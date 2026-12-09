@@ -24,6 +24,18 @@ export function reportOverlapsRange(report, dateFrom, dateTo) {
   return dateRangesOverlap(firstDay, lastDay, dateFrom, dateTo);
 }
 
+export function meetingTasksForEmployee(meeting, employeeId, dateFrom, dateTo) {
+  if (meeting.status === "draft") return [];
+  return (meeting.tasks || []).filter((task) => [...(task.ownerIds || []), task.ownerId].includes(employeeId)
+    && task.status !== "completed" && dateInRange(task.deadline || meeting.date, dateFrom, dateTo));
+}
+
+export function formatDashboardDate(value) {
+  const [year, month, day] = String(value || "").split("-").map(Number);
+  if (!year || !month || !day) return value;
+  return new Intl.DateTimeFormat("cs-CZ").format(new Date(year, month - 1, day));
+}
+
 export function yearsCovered(dateFrom, dateTo) {
   const firstYear = Number(String(dateFrom).slice(0, 4));
   const lastYear = Number(String(dateTo).slice(0, 4));

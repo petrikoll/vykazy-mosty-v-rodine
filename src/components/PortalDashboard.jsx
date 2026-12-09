@@ -230,7 +230,7 @@ export default function PortalDashboard({ portal, positions, project, onNavigate
   const quickActions = [
     { id: "reports", label: "Otevřít výkazy", icon: ClipboardCheck },
     { id: "education", label: "Vzdělávací plány", icon: GraduationCap },
-    { id: "supervisions", label: "Přidat supervizi", icon: ShieldCheck },
+    { id: "supervisions", label: "Supervize", icon: ShieldCheck },
     { id: "meetings", label: "Nový zápis z porady", icon: BookOpenCheck },
   ];
 
