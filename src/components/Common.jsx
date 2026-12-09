@@ -92,7 +92,7 @@ export const SectionTabs = ({ items, value, onChange, label }) => <div role="gro
   {items.map((item) => <button key={item.value} type="button" aria-pressed={value === item.value} onClick={() => { if (item.value !== value && confirmUnsavedChanges()) onChange(item.value); }} className={`min-h-9 min-w-0 flex-1 rounded-lg px-2 py-1.5 text-xs font-bold outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2 sm:px-3 sm:text-sm ${value === item.value ? "bg-blue-700 text-white" : "text-slate-600 hover:bg-blue-100"}`}>{item.label}</button>)}
 </div>;
 
-export const StatusBadge = ({ status }) => {
+export const StatusBadge = ({ status, label }) => {
   const labels = {
     scheduled: "Založeno – čeká na zápis", draft: "Koncept", submitted: "Předáno", ready_for_signature: "Připraveno k podpisu", returned: "Vráceno k opravě",
     approved: "Schváleno", printed: "Vytištěno", signed_archived: "Podepsáno a archivováno",
@@ -107,7 +107,7 @@ export const StatusBadge = ({ status }) => {
     archived: "bg-violet-100 text-violet-700", missing: "bg-slate-100 text-slate-600",
     missing_plan: "bg-slate-100 text-slate-600",
   };
-  return <span className={`inline-flex rounded-full px-2.5 py-1 text-xs font-bold ${colors[status] || colors.draft}`}>{labels[status] || status}</span>;
+  return <span className={`inline-flex rounded-full px-2.5 py-1 text-xs font-bold ${colors[status] || colors.draft}`}>{label || labels[status] || status}</span>;
 };
 
 export const Empty = ({ children }) => <p className="rounded-lg border border-dashed border-slate-300 p-4 text-center text-sm text-slate-500">{children}</p>;

@@ -49,6 +49,11 @@ assert.equal(merged.results.length, 2);
 assert.ok(merged.results.every((item) => item.pageCount === 1));
 
 await removeImport(merged.importDir);
+const differentMonth = await analyzeBundles({
+  files: [{ originalName: "2026-10__Casemanager__Anna_Novakova.pdf", buffer: await onePagePdf() }],
+  reports,
+});
+assert.equal(differentMonth.candidates[0].reportId, "");
 await fs.rm(testRoot, { recursive: true, force: true });
 
 console.log("signed report multi-file import tests passed");

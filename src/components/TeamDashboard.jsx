@@ -1,8 +1,8 @@
 import { isEducationEligible } from "../educationEligibility.mjs";
-import React, { useMemo, useState } from "react";
+import React, { useMemo } from "react";
 import { ClipboardCheck, GraduationCap, ListChecks, RotateCcw, ShieldCheck, Users } from "lucide-react";
 import { Button, Card, Field, Input, StatusBadge } from "./Common.jsx";
-import { dateInRange, dateRangesOverlap, reportOverlapsRange, yearsCovered } from "../dashboardRange.mjs";
+import { dateInRange, dateRangesOverlap, formatDashboardDate, meetingTasksForEmployee, reportOverlapsRange, yearsCovered } from "../dashboardRange.mjs";
 
 const YEARS = [2026, 2027, 2028];
 
@@ -20,12 +20,6 @@ function formatHours(value) {
   return Number(value || 0).toLocaleString("cs-CZ", { maximumFractionDigits: 2 });
 }
 
-function formatDate(value) {
-  const [year, month, day] = String(value || "").split("-").map(Number);
-  if (!year || !month || !day) return value;
-  return new Intl.DateTimeFormat("cs-CZ").format(new Date(year, month - 1, day));
-}
-
 function positionNames(employee, positions) {
   if (employee.appRole === "project_manager") return ["Projektový manažer"];
   return (employee.assignments || [])
@@ -33,8 +27,8 @@ function positionNames(employee, positions) {
     .filter(Boolean);
 }
 
-export default function TeamDashboard({ portal, positions, onNavigate }) {
-  const [range, setRange] = useState(initialRange);
+export default function TeamDashboard({ portal, positions, range: selectedRange, onRangeChange, onNavigate }) {
+  const range = selectedRange || initialRange();
   const { dateFrom, dateTo } = range;
   const planYears = useMemo(() => yearsCovered(dateFrom, dateTo), [dateFrom, dateTo]);
   const isAdmin = ["director", "project_manager"].includes(portal.employee.appRole);
@@ -52,9 +46,7 @@ export default function TeamDashboard({ portal, positions, onNavigate }) {
       year,
       status: portal.educationPlans.find((item) => item.employeeId === employee.id && Number(item.year) === year)?.status || "missing_plan",
     }));
-    const meetingTasks = portal.meetings.filter((meeting) => meeting.status !== "draft")
-      .flatMap((meeting) => (meeting.tasks || []).filter((task) => ([...(task.ownerIds || []), task.ownerId].includes(employee.id))
-        && task.status !== "completed" && dateInRange(task.deadline || meeting.date, dateFrom, dateTo)));
+    const meetingTasks = portal.meetings.flatMap((meeting) => meetingTasksForEmployee(meeting, employee.id, dateFrom, dateTo));
     return {
       employee,
       educationEligible,
@@ -88,19 +80,20 @@ export default function TeamDashboard({ portal, positions, onNavigate }) {
 
   const updateDateFrom = (value) => {
     if (!value) return;
-    setRange((current) => ({ dateFrom: value, dateTo: current.dateTo < value ? value : current.dateTo }));
+    onRangeChange({ dateFrom: value, dateTo: dateTo < value ? value : dateTo });
   };
   const updateDateTo = (value) => {
     if (!value) return;
-    setRange((current) => ({ dateFrom: current.dateFrom > value ? value : current.dateFrom, dateTo: value }));
+    onRangeChange({ dateFrom: dateFrom > value ? value : dateFrom, dateTo: value });
   };
-  const rangeLabel = `${formatDate(dateFrom)} – ${formatDate(dateTo)}`;
+  const rangeLabel = `${formatDashboardDate(dateFrom)} – ${formatDashboardDate(dateTo)}`;
+  const openEmployeeSection = (section, employeeId, extra = {}) => onNavigate(section, { employeeId, dateFrom, dateTo, ...extra });
 
   return <div className="space-y-3">
     <Card title="Souhrn týmu" subtitle="Souhrn se přepočítává podle zvoleného období; úkoly se řídí termínem splnění." actions={<div className="flex flex-wrap items-end justify-end gap-2">
       <div className="w-36"><Field label="Od"><Input type="date" min={`${YEARS[0]}-01-01`} max={`${YEARS.at(-1)}-12-31`} value={dateFrom} onChange={(event) => updateDateFrom(event.target.value)}/></Field></div>
       <div className="w-36"><Field label="Do"><Input type="date" min={`${YEARS[0]}-01-01`} max={`${YEARS.at(-1)}-12-31`} value={dateTo} onChange={(event) => updateDateTo(event.target.value)}/></Field></div>
-      <Button variant="secondary" compact onClick={() => setRange(initialRange())} title="Nastavit celý aktuální rok"><RotateCcw className="mr-1 inline" size={14}/>Celý rok</Button>
+      <Button variant="secondary" compact onClick={() => onRangeChange(initialRange())} title="Nastavit celý aktuální rok"><RotateCcw className="mr-1 inline" size={14}/>Celý rok</Button>
     </div>}>
       <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-5">{summary.map(({ label, value, icon: Icon, tone }) => <div key={label} className={`flex items-center gap-2 rounded-lg border border-slate-200 px-2.5 py-2 ${tone}`}><Icon className="shrink-0" size={18}/><div><div className="text-[10px] font-bold uppercase tracking-wide opacity-70">{label}</div><div className="text-lg font-extrabold">{value}</div></div></div>)}</div>
     </Card>
@@ -111,11 +104,11 @@ export default function TeamDashboard({ portal, positions, onNavigate }) {
           <thead><tr className="border-b border-slate-200 text-xs uppercase text-slate-500"><th className="px-2 py-2">Pracovník a pozice</th><th className="px-2 py-2 text-right">Vzdělávání</th><th className="px-2 py-2 text-right">Supervize</th><th className="px-2 py-2">Vzdělávací plán</th><th className="px-2 py-2">Výkazy práce</th><th className="px-2 py-2 text-right">Úkoly</th></tr></thead>
           <tbody>{rows.map((row) => <tr key={row.employee.id} className="border-b border-slate-100 last:border-0">
             <td className="px-2 py-2.5"><strong className="text-slate-950">{row.employee.name}</strong><div className="mt-0.5 text-xs text-slate-500">{row.positions.join(" · ") || "Bez přiřazené pozice"}</div></td>
-            <td className="px-2 py-2.5 text-right">{!row.educationEligible ? <span className="text-slate-400">—</span> : <button className="font-extrabold text-blue-800 hover:underline" onClick={() => onNavigate("education")}>{formatHours(row.educationHours)} h</button>}</td>
-            <td className="px-2 py-2.5 text-right"><button className="font-extrabold text-blue-800 hover:underline" onClick={() => onNavigate("supervisions")}>{formatHours(row.supervisionHours)} h</button><div className="text-[11px] text-slate-500">{row.supervisionCount} záznamů</div></td>
-            <td className="px-2 py-2.5">{!row.educationEligible ? <span className="text-xs font-semibold text-slate-500">Nevyžaduje se</span> : <button className="space-y-1 text-left" onClick={() => onNavigate("education")}>{row.plans.map((plan) => <span key={plan.year} className="flex items-center gap-1.5"><span className="text-[11px] font-semibold text-slate-500">{plan.year}</span><StatusBadge status={plan.status}/></span>)}</button>}</td>
-            <td className="px-2 py-2.5">{row.projectManager ? <span className="text-xs font-semibold text-slate-500">Nevyžaduje se</span> : <button className="text-left hover:underline" onClick={() => onNavigate("reports")}><strong>{row.approvedReportCount} schváleno</strong><span className="text-slate-500"> / {row.reportCount} celkem</span>{row.returnedReportCount > 0 && <span className="block text-xs font-bold text-red-700">{row.returnedReportCount} vráceno</span>}</button>}</td>
-            <td className="px-2 py-2.5 text-right"><button className="font-extrabold text-blue-800 hover:underline" onClick={() => onNavigate("meetings")}>{row.taskCount}</button></td>
+            <td className="px-2 py-2.5 text-right">{!row.educationEligible ? <span className="text-slate-400">—</span> : <button className="font-extrabold text-blue-800 hover:underline" aria-label={`Absolvované vzdělávání · ${row.employee.name} · ${formatHours(row.educationHours)} h`} onClick={() => openEmployeeSection("education", row.employee.id, { tab: "records" })}>{formatHours(row.educationHours)} h</button>}</td>
+            <td className="px-2 py-2.5 text-right"><button className="font-extrabold text-blue-800 hover:underline" aria-label={`Supervize · ${row.employee.name} · ${formatHours(row.supervisionHours)} h`} onClick={() => openEmployeeSection("supervisions", row.employee.id)}>{formatHours(row.supervisionHours)} h</button><div className="text-[11px] text-slate-500">{row.supervisionCount} záznamů</div></td>
+            <td className="px-2 py-2.5">{!row.educationEligible ? <span className="text-xs font-semibold text-slate-500">Nevyžaduje se</span> : <div className="space-y-1">{row.plans.map((plan) => <button key={plan.year} className="flex min-h-9 items-center gap-1.5 text-left" aria-label={`Vzdělávací plán · ${row.employee.name} · ${plan.year}`} onClick={() => openEmployeeSection("education", row.employee.id, { tab: "plans", year: plan.year })}><span className="text-[11px] font-semibold text-slate-500">{plan.year}</span><StatusBadge status={plan.status}/></button>)}</div>}</td>
+            <td className="px-2 py-2.5">{row.projectManager ? <span className="text-xs font-semibold text-slate-500">Nevyžaduje se</span> : <button className="text-left hover:underline" aria-label={`Výkazy práce · ${row.employee.name}`} onClick={() => openEmployeeSection("reports", row.employee.id)}><strong>{row.approvedReportCount} schváleno</strong><span className="text-slate-500"> / {row.reportCount} celkem</span>{row.returnedReportCount > 0 && <span className="block text-xs font-bold text-red-700">{row.returnedReportCount} vráceno</span>}</button>}</td>
+            <td className="px-2 py-2.5 text-right"><button className="font-extrabold text-blue-800 hover:underline" aria-label={`Úkoly z porad · ${row.employee.name} · ${row.taskCount}`} onClick={() => openEmployeeSection("meetings", row.employee.id)}>{row.taskCount}</button></td>
           </tr>)}</tbody>
         </table>
       </div>

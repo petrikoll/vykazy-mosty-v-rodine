@@ -1,3 +1,5 @@
+import { meetingTasksForEmployee } from "../dashboardRange.mjs";
+import SummaryFilter from "./SummaryFilter.jsx";
 import React, { useRef, useState } from "react";
 import { confirmUnsavedChanges, useGuardedState } from "../unsavedChanges.jsx";
 import { Archive, Eye, Pencil, Plus, Sparkles, Trash2, Upload } from "lucide-react";
@@ -102,11 +104,12 @@ function TaskOwnerPicker({ task, employees, externalParticipantNames, onChange }
   </details>;
 }
 
-export default function Meetings({ employee, employees, meetings, project, onRefresh }) {
+export default function Meetings({ employee, employees, meetings, project, context, onRefresh }) {
   const canManageMeeting = ["manager", "director"].includes(employee.appRole);
   const [form, setForm, resetForm] = useGuardedState(blankForm);
   const [view, setView] = useState("archive");
   const [selectedYear, setSelectedYear] = useState(currentMeetingYear);
+  const [summaryFilter, setSummaryFilter] = useState(context);
   const [externalName, setExternalName, resetExternalName] = useGuardedState("");
   const [selectedMeeting, setSelectedMeeting] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -281,7 +284,10 @@ export default function Meetings({ employee, employees, meetings, project, onRef
   };
 
   const selectedTasks = selectedMeeting ? [...meetingFollowUpTasks(selectedMeeting, meetings, employees), ...meetingTasksFromRecord(selectedMeeting, employees)] : [];
-  const meetingsForYear = meetings.filter((meeting) => Number(String(meeting.date || "").slice(0, 4)) === selectedYear);
+  const matchingTasks = (meeting) => summaryFilter
+    ? meetingTasksForEmployee(meeting, summaryFilter.employeeId, summaryFilter.dateFrom, summaryFilter.dateTo) : [];
+  const visibleMeetings = summaryFilter ? meetings.filter((meeting) => matchingTasks(meeting).length > 0)
+    : meetings.filter((meeting) => Number(String(meeting.date || "").slice(0, 4)) === selectedYear);
 
   const remove = async (meeting) => {
     if (!window.confirm(`Opravdu smazat zápis z porady ze dne ${meeting.date}?${meeting.driveFileId ? " PDF na Google Disku se přesune do koše." : ""}`)) return;
@@ -295,9 +301,9 @@ export default function Meetings({ employee, employees, meetings, project, onRef
 
   return <fieldset disabled={busy} className="min-w-0 space-y-3">
     <Notice notice={notice}/>
-    {view === "archive" && <SectionTabs label="Rok porady" value={selectedYear} onChange={setSelectedYear} items={MEETING_YEARS.map((year) => ({ value: year, label: `Porady ${year}` }))}/>}
+    {view === "archive" && !summaryFilter && <SectionTabs label="Rok porady" value={selectedYear} onChange={setSelectedYear} items={MEETING_YEARS.map((year) => ({ value: year, label: `Porady ${year}` }))}/>}
     {view === "archive" ? <Card
-      title="Přehled porad a zápisů"
+      title={summaryFilter ? "Porady s otevřenými úkoly pracovníka" : "Přehled porad a zápisů"}
       subtitle="Poradu může založit a zápis pořídit kterýkoli pracovník. Odeslaný zápis schvaluje Odborný garant nebo Vedoucí služby/programu."
       actions={<div className="flex flex-wrap gap-2">
         <input ref={importInput} className="hidden" type="file" accept=".pdf,.docx,.txt,.png,.jpg,.jpeg,.webp" onChange={(event) => importMeeting(event.target.files?.[0])}/>
@@ -305,10 +311,12 @@ export default function Meetings({ employee, employees, meetings, project, onRef
         <Button compact disabled={busy} onClick={startNewMeeting}><Plus className="mr-1 inline" size={16}/>Založit poradu</Button>
       </div>}
     >
-      {!meetingsForYear.length ? <Empty>Pro rok {selectedYear} zatím nebyla založena žádná porada.</Empty> : <div className="space-y-2">
-        {meetingsForYear.toSorted((a, b) => b.date.localeCompare(a.date)).map((item) => <article key={item.id} className="flex flex-col gap-2 rounded-lg border border-slate-200 px-3 py-2.5 lg:flex-row lg:items-center lg:justify-between">
+      <SummaryFilter filter={summaryFilter} employee={employees.find(({ id }) => id === summaryFilter?.employeeId)} onClear={() => setSummaryFilter(null)}/>
+      {!visibleMeetings.length ? <Empty>{summaryFilter ? "Pro vybraného pracovníka a období nejsou otevřené úkoly z porad." : `Pro rok ${selectedYear} zatím nebyla založena žádná porada.`}</Empty> : <div className={summaryFilter ? "mt-2 space-y-2" : "space-y-2"}>
+        {visibleMeetings.toSorted((a, b) => b.date.localeCompare(a.date)).map((item) => <article key={item.id} className="flex flex-col gap-2 rounded-lg border border-slate-200 px-3 py-2.5 lg:flex-row lg:items-center lg:justify-between">
           <div className="min-w-0 flex-1">
             <h3 className="text-sm font-bold">{item.date} · Porada</h3>
+            {summaryFilter && <ul className="mt-1 list-disc space-y-0.5 pl-4 text-xs text-slate-700">{matchingTasks(item).map((task, index) => <li key={task.id || index}>{task.text}</li>)}</ul>}
             <div className="mt-0.5 text-xs text-slate-500">{(item.participantNames || []).join(", ") || "Účastníci zatím neuvedeni"}{meetingMinutesAuthorName(item) ? ` · zapsal/a ${meetingMinutesAuthorName(item)}` : ""}</div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -348,7 +356,7 @@ export default function Meetings({ employee, employees, meetings, project, onRef
       <div className="mt-3 flex flex-wrap gap-2">
         {!form.id && <Button variant="secondary" disabled={busy || !form.date || hasContent} onClick={() => save("scheduled")}><Plus className="mr-1 inline" size={16}/>Založit poradu bez zápisu</Button>}
         <Button variant="secondary" disabled={busy || !hasContent} onClick={useAi}><Sparkles className="mr-1 inline" size={16}/>Uspořádat zápis pomocí Gemini</Button>
-        <Button variant="secondary" disabled={busy || !form.date || !hasContent} onClick={() => save("draft")}>Uložit koncept</Button>
+        <Button variant="secondary" disabled={busy || !form.date || !hasContent} onClick={() => save("draft")}>Uložit koncept zápisu</Button>
         <Button disabled={busy || !form.date || !hasContent} onClick={() => save("submit")}>Odeslat zápis ke schválení</Button>
       </div>
     </Card>}
